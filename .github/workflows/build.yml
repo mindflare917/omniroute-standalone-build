@@ -1,0 +1,325 @@
+name: Build OmniRoute standalone
+
+# Builds a standalone bundle of the public MIT-licensed OmniRoute project
+# at a pinned upstream commit and publishes it as a Release asset.
+# No secrets are used or needed: the upstream build stubs its database,
+# and all runtime configuration belongs to the operator at deploy time.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: omniroute-standalone-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_SHA: deb776625545467521ed5ecb708fd220a91d2d69
+  NEXT_TELEMETRY_DISABLED: "1"
+  OMNIROUTE_SKIP_SYSTEM_TRUST: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Runner guard, disk reclaim, swap
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/assets" "$RUNNER_TEMP/private"
+          main() {
+            echo "== runner =="; uname -a; nproc; free -h; df -h / /mnt 2>/dev/null || df -h
+            MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+            echo "MemTotal kB: $MEM_KB"
+            if [ "$MEM_KB" -lt 12000000 ]; then
+              echo "FATAL: runner has <12 GB RAM; upstream build is known to OOM there"
+              return 1
+            fi
+            # Reclaim disk (non-fatal, standard hosted-runner bloat)
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /usr/local/share/boost /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+            # 12 GB swapfile, preferring /mnt when it has room
+            sudo swapoff -a 2>/dev/null || true
+            sudo rm -f /mnt/swapfile /swapfile 2>/dev/null || true
+            MNT_FREE_KB=$(df -Pk /mnt 2>/dev/null | awk 'NR==2{print $4}')
+            if [ -n "${MNT_FREE_KB:-}" ] && [ "$MNT_FREE_KB" -gt 14000000 ]; then
+              SWAP=/mnt/swapfile
+            else
+              SWAP=/swapfile
+            fi
+            echo "swapfile: $SWAP"
+            sudo fallocate -l 12G "$SWAP"
+            sudo chmod 600 "$SWAP"
+            sudo mkswap "$SWAP"
+            sudo swapon "$SWAP"
+            free -h; df -h / /mnt 2>/dev/null || df -h
+          }
+          main 2>&1 | tee "$RUNNER_TEMP/logs/00-runner.log"
+
+      - name: Checkout upstream OmniRoute at pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: cheaper-inference/OmniRoute
+          ref: deb776625545467521ed5ecb708fd220a91d2d69
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify pinned HEAD
+        run: |
+          set -euo pipefail
+          HEAD=$(git rev-parse HEAD)
+          echo "HEAD=$HEAD expected=$UPSTREAM_SHA" | tee "$RUNNER_TEMP/logs/01-checkout.log"
+          test "$HEAD" = "$UPSTREAM_SHA"
+
+      - name: Set up Node.js 24.22.1
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+
+      - name: Install dependencies (lockfile, no scripts)
+        run: |
+          set -uo pipefail
+          main() {
+            set -e
+            node --version
+            npm install -g --ignore-scripts --no-audit --no-fund npm@11.15.0
+            npm --version
+            export NPM_CONFIG_LEGACY_PEER_DEPS=true
+            export ONNXRUNTIME_NODE_INSTALL=skip
+            ok=0
+            for attempt in 1 2 3; do
+              echo "== npm ci attempt $attempt =="
+              if npm ci --include=optional --ignore-scripts --no-audit --no-fund --legacy-peer-deps; then
+                ok=1; break
+              fi
+              echo "npm ci attempt $attempt failed; retrying in 15s"
+              sleep 15
+            done
+            [ "$ok" = 1 ] || { echo "FATAL: npm ci failed 3 times"; return 1; }
+            if [ -e .env ]; then echo "NOTE: install created .env; removing it"; rm -f .env; fi
+            test ! -e .env
+            node scripts/ci/verify-ci-install.mjs
+            node --input-type=module -e 'const m = await import("wreq-js"); await m.createTransport(); console.log("wreq-js transport OK"); process.exit(0);'
+            df -h /; free -h
+          }
+          main 2>&1 | tee "$RUNNER_TEMP/logs/02-install.log"
+
+      - name: Build (webpack, upstream npm run build)
+        env:
+          OMNIROUTE_USE_TURBOPACK: "0"
+          CIRCLE_NODE_TOTAL: "2"
+          NODE_OPTIONS: --max-old-space-size=12288
+          OMNIROUTE_BUILD_MEMORY_MB: "12288"
+        run: |
+          set -uo pipefail
+          main() {
+            set -e
+            test ! -e .env
+            echo "build start: $(date -u +%FT%TZ)"
+            time npm run build
+            echo "build end: $(date -u +%FT%TZ)"
+            free -h; df -h /
+            du -sh .build/next .build/next/standalone 2>/dev/null || true
+          }
+          main 2>&1 | tee "$RUNNER_TEMP/logs/03-build.log"
+
+      - name: Complete bundle and assert contents
+        run: |
+          set -uo pipefail
+          main() {
+            set -e
+            S=.build/next/standalone
+            test -d "$S"
+            # Full better-sqlite3 (tracing can leave it hollow), license, healthcheck
+            mkdir -p "$S/node_modules/better-sqlite3"
+            cp -a node_modules/better-sqlite3/. "$S/node_modules/better-sqlite3/"
+            cp LICENSE "$S/"
+            cp scripts/dev/healthcheck.mjs "$S/" || true
+            # Upstream path sanitizer: build root -> "." in server.js and
+            # .build/next/required-server-files.json inside the bundle
+            node --input-type=module -e "import { assemblePathSanitize } from './scripts/build/assembleStandalone.mjs'; console.log('paths sanitised:', assemblePathSanitize(process.cwd(), '.build/next/standalone', '.build/next'));"
+            OMNIROUTE_BUILD_SHA="$UPSTREAM_SHA" node scripts/build/write-build-sha.mjs
+            VERSION=$(node -p "require('./package.json').version")
+            {
+              echo "project: OmniRoute (cheaper-inference/OmniRoute), MIT"
+              echo "upstream_commit: $UPSTREAM_SHA"
+              echo "version: $VERSION"
+              echo "node: $(node --version)"
+              echo "npm: $(npm --version)"
+              echo "bundler: webpack (OMNIROUTE_USE_TURBOPACK=0)"
+              echo "platform: linux-x64"
+              echo "built_utc: $(date -u +%FT%TZ)"
+              echo "workflow_run: ${{ github.run_id }} attempt ${{ github.run_attempt }}"
+            } > "$S/BUILD_INFO.txt"
+            cat "$S/BUILD_INFO.txt"
+            echo "== hard asserts =="
+            fail=0
+            for p in server.js server-ws.mjs dev/run-standalone.mjs \
+                     build/bootstrap-env.mjs .build/next/static \
+                     .build/next/required-server-files.json public migrations \
+                     node_modules/better-sqlite3/prebuilds/linux-x64.node \
+                     node_modules/wreq-js LICENSE BUILD_SHA BUILD_INFO.txt; do
+              if [ -e "$S/$p" ]; then echo "OK   $p"; else echo "MISS $p"; fail=1; fi
+            done
+            if [ -e "$S/docs" ]; then echo "OK   docs"; else echo "WARN docs absent (not an upstream bundle entry)"; fi
+            if [ -f "$S/.env" ]; then echo "MISS .env present in bundle"; fail=1; else echo "OK   no .env"; fi
+            if grep -F "$GITHUB_WORKSPACE" "$S/server.js" "$S/.build/next/required-server-files.json" >/dev/null 2>&1; then
+              echo "MISS build-machine workspace path still baked into server files"; fail=1
+            else
+              echo "OK   no workspace path in server.js / required-server-files.json"
+            fi
+            echo "static files: $(find "$S/.build/next/static" -type f | wc -l)"
+            echo "migrations:   $(find "$S/migrations" -type f | wc -l)"
+            du -sh "$S"
+            [ "$fail" = 0 ] || { echo "FATAL: bundle asserts failed"; return 1; }
+          }
+          main 2>&1 | tee "$RUNNER_TEMP/logs/04-assemble.log"
+
+      - name: Native module smoke (inside bundle)
+        run: |
+          set -uo pipefail
+          main() {
+            set -e
+            cd .build/next/standalone
+            node -e 'const D=require("better-sqlite3"); const db=new D(":memory:"); const r=db.prepare("SELECT 42 AS v").get(); if(r.v!==42) process.exit(1); console.log("better-sqlite3 OK", r.v);'
+            node --input-type=module -e 'const m = await import("wreq-js"); await m.createTransport(); console.log("wreq-js transport OK (bundle)"); process.exit(0);'
+          }
+          main 2>&1 | tee "$RUNNER_TEMP/logs/05-native-smoke.log"
+
+      - name: Boot smoke (isolated data dir; raw output never published)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          # First boot generates local credentials in the data dir and may
+          # print them. Raw server output therefore goes to a private dir
+          # that is NEVER uploaded; only status codes and timings are logged.
+          SUMMARY="$RUNNER_TEMP/logs/06-boot-smoke.log"
+          : > "$SUMMARY"
+          S="$GITHUB_WORKSPACE/.build/next/standalone"
+          if [ ! -f "$S/server.js" ]; then echo "boot_smoke: SKIPPED (no bundle)" | tee "$SUMMARY"; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/smoke-data" "$RUNNER_TEMP/private"
+          cd "$S"
+          setsid env DATA_DIR="$RUNNER_TEMP/smoke-data" PORT=20128 \
+            OMNIROUTE_HOSTNAME=127.0.0.1 HOSTNAME=127.0.0.1 NODE_ENV=production \
+            OMNIROUTE_MIGRATIONS_DIR="$S/migrations" OMNIROUTE_MEMORY_MB=1024 \
+            NEXT_TELEMETRY_DISABLED=1 OMNIROUTE_SKIP_SYSTEM_TRUST=1 \
+            node dev/run-standalone.mjs > "$RUNNER_TEMP/private/server.log" 2>&1 &
+          PID=$!
+          cleanup() { kill -TERM "-$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true; sleep 5; kill -KILL "-$PID" 2>/dev/null || true; }
+          trap cleanup EXIT
+          START=$(date +%s); PING=""; HEALTHZ=""
+          for i in $(seq 1 48); do
+            PING=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:20128/api/health/ping || echo 000)
+            HEALTHZ=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:20128/healthz || echo 000)
+            echo "t+$(( $(date +%s) - START ))s ping=$PING healthz=$HEALTHZ" >> "$SUMMARY"
+            if [ "$PING" = 200 ] || [ "$HEALTHZ" = 200 ]; then break; fi
+            kill -0 "$PID" 2>/dev/null || { echo "server process exited early" >> "$SUMMARY"; break; }
+            sleep 5
+          done
+          LOGIN=$(curl -s -o /dev/null -w '%{http_code} %{time_total}s %{size_download}B' --max-time 30 http://127.0.0.1:20128/login || echo "000 - -")
+          ROOT=$(curl -s -o /dev/null -w '%{http_code} %{time_total}s' --max-time 30 http://127.0.0.1:20128/ || echo "000 -")
+          {
+            echo "boot_smoke_ping: $PING"
+            echo "boot_smoke_healthz: $HEALTHZ"
+            echo "boot_smoke_login: $LOGIN"
+            echo "boot_smoke_root: $ROOT"
+            echo "boot_smoke_seconds_to_healthy: $(( $(date +%s) - START ))"
+            echo "server_log_lines_withheld: $(wc -l < "$RUNNER_TEMP/private/server.log" 2>/dev/null || echo 0)"
+          } | tee -a "$SUMMARY"
+          cat "$SUMMARY"
+          if [ "$PING" = 200 ] || [ "$HEALTHZ" = 200 ]; then
+            echo "boot_smoke: PASS" | tee -a "$SUMMARY"
+          else
+            echo "boot_smoke: FAIL" | tee -a "$SUMMARY"; exit 1
+          fi
+
+      - name: Pack tarball
+        if: always()
+        run: |
+          set -uo pipefail
+          main() {
+            set -e
+            S=.build/next/standalone
+            if [ ! -f "$S/server.js" ]; then echo "no bundle to pack"; return 0; fi
+            # Never ship runtime state: drop caches and any env files a smoke
+            # boot could have created inside the bundle.
+            rm -rf "$S/.build/next/cache" "$S/.env" "$S/server.env" "$S/.env.local"
+            find "$S" -maxdepth 2 \( -name '.env' -o -name 'server.env' \) -delete
+            if [ -f "$RUNNER_TEMP/logs/06-boot-smoke.log" ]; then
+              grep -E '^boot_smoke' "$RUNNER_TEMP/logs/06-boot-smoke.log" >> "$S/BUILD_INFO.txt" || true
+            fi
+            cp "$S/BUILD_INFO.txt" "$RUNNER_TEMP/assets/BUILD_INFO.txt" || true
+            NAME=omniroute-standalone-deb77662-linux-x64-node24.tar.gz
+            tar -czf "$RUNNER_TEMP/assets/$NAME" -C .build/next standalone
+            SIZE=$(stat -c%s "$RUNNER_TEMP/assets/$NAME")
+            echo "tarball bytes: $SIZE"
+            cd "$RUNNER_TEMP/assets"
+            if [ "$SIZE" -ge 1900000000 ]; then
+              echo "tarball >=1.9GB; splitting into 1500M parts"
+              sha256sum "$NAME" > SHA256SUMS.whole
+              split -b 1500M "$NAME" "$NAME.part-"
+              rm -f "$NAME"
+              sha256sum "$NAME".part-* > SHA256SUMS
+              cat SHA256SUMS.whole >> SHA256SUMS; rm -f SHA256SUMS.whole
+            else
+              sha256sum "$NAME" > SHA256SUMS
+            fi
+            cat SHA256SUMS; ls -lh
+          }
+          main 2>&1 | tee "$RUNNER_TEMP/logs/07-pack.log"
+
+      - name: Publish release (tarball and/or logs)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          # Defence in depth: redact credential-shaped values from every log
+          # before anything is uploaded. Raw smoke output and the smoke data
+          # dir live outside logs/ and are never included.
+          python3 - <<'PY'
+          import os, re, pathlib
+          logs = pathlib.Path(os.environ["RUNNER_TEMP"]) / "logs"
+          pats = [
+              (re.compile(r'(?i)([A-Za-z0-9_]*(?:secret|password|passwd|token|api[_-]?key|encryption|private[_-]?key|credential|auth)[A-Za-z0-9_]*\s*[:=]\s*)\S+'), r'\1[REDACTED]'),
+              (re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._\-]+'), 'Bearer [REDACTED]'),
+              (re.compile(r'\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}\b'), '[REDACTED-JWT]'),
+              (re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b'), '[REDACTED]'),
+              (re.compile(r'\bsk-[A-Za-z0-9_\-]{16,}\b'), '[REDACTED]'),
+          ]
+          for f in logs.glob("*.log"):
+              text = f.read_text(errors="replace")
+              for pat, repl in pats:
+                  text = pat.sub(repl, text)
+              f.write_text(text)
+          print("logs redacted:", sorted(p.name for p in logs.glob('*.log')))
+          PY
+          tar -czf "$RUNNER_TEMP/assets/build-logs.tar.gz" -C "$RUNNER_TEMP" logs
+          TAG="build-${{ github.run_id }}-${{ github.run_attempt }}"
+          {
+            echo "Standalone build of public MIT OmniRoute (cheaper-inference/OmniRoute)."
+            echo
+            echo "- Upstream commit: $UPSTREAM_SHA (v3.8.56)"
+            echo "- Target: linux-x64, Node 24, webpack"
+            echo "- Workflow run: ${{ github.run_id }} (attempt ${{ github.run_attempt }}), job status at publish: $JOB_STATUS"
+            echo "- Verify downloads with SHA256SUMS; see BUILD_INFO.txt and build-logs.tar.gz"
+            echo "- Contains no secrets or runtime configuration."
+          } > "$RUNNER_TEMP/notes.md"
+          ls -lh "$RUNNER_TEMP/assets"
+          # Workspace .git is the upstream checkout, so --repo is mandatory.
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber "$RUNNER_TEMP"/assets/*
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" \
+              --title "OmniRoute standalone deb77662 ($TAG)" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              "$RUNNER_TEMP"/assets/*
+          fi
+          gh release view "$TAG" --repo "${{ github.repository }}" --json url,assets \
+            --jq '.url, (.assets[] | "\(.name) \(.size) \(.url)")'
